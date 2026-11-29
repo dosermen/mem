@@ -11,7 +11,7 @@ except ImportError:
                    check=True)
     from PIL import Image, ImageDraw, ImageFont
 
-W, H = 1600, 1050
+W, H = 1600, 1150
 INK = (26, 26, 26)
 BLUE = (47, 111, 176)
 GREEN = (63, 155, 84)
@@ -126,8 +126,8 @@ text_c((mx1 + mx2) // 2, my1 + 148,
        "tools/call \u2192 _mcp_dispatch \u2192 same cmd_* functions as CLI",
        F_CAP, GRAY)
 text_c((mx1 + mx2) // 2, my1 + 176,
-       "artifacts fallback: logs\\*.md  \u00b7  node-pkg skipped "
-       "(MEM_ARTIFACTS_SKIP)", F_CAP, GRAY)
+       "artifacts: logs\\*.md + sessions\\*.md  \u00b7  "
+       "MEM_ARTIFACTS_SKIP", F_CAP, GRAY)
 
 # ---- CLI side entry ----
 box(40, 398, 218, 482, (245, 245, 245), GRAY, 2)
@@ -140,7 +140,7 @@ text_c(129, 512, "same cmd_* functions", F_CAP, GRAY)
 arrow(520, my2 + 4, 450, 636, GREEN, 3)
 label(430, 585, "remember \u2192 write md \u2192 sync", GREEN)
 arrow(1240, my2 + 4, 1150, 636, GREEN, 3)
-label(1180, 585, "recall \u2192 FTS5 + rerank", GREEN)
+label(1180, 585, "recall \u2192 hybrid (bm25+rec+imp+cos)", GREEN)
 
 # ---- Tier 3: storage ----
 box(150, 640, 700, 780, (233, 246, 236), GREEN)
@@ -169,8 +169,8 @@ text_c(455, 958, "skip node-pkg \u00b7 MEM_ARTIFACTS_SKIP (24.11)",
 # ---- Sweep task ----
 box(790, 850, 1120, 1000, (253, 240, 227), ORANGE)
 text_c(955, 890, "Mem-Sweep \u00b7 10 min", F_BOX)
-text_c(955, 928, "one embed lock: records + art_vec", F_CAP, GRAY)
-text_c(955, 958, "doctor \u2192 link-suggestions.md", F_CAP, GRAY)
+text_c(955, 928, "export sessions \u2192 sweep \u00b7 1 lock", F_CAP, GRAY)
+text_c(955, 958, "art_vec + doctor \u2192 link-sugg.", F_CAP, GRAY)
 arrow(700, 848, 900, 782, GREEN, 3)
 label(790, 834, "insert art_vec", GREEN)
 arrow(970, 848, 1090, 782, GREEN, 3)
@@ -184,10 +184,24 @@ text_c(1315, 958, "down \u2192 FTS; local server NOT started", F_CAP, GRAY)
 arrow(1250, 784, 1330, 846, ORANGE, 3, dash=True)
 label(1395, 815, "embed / cosine", ORANGE)
 
+# ---- scheduled tasks strip ----
+box(150, 1020, 1470, 1100, (250, 250, 250), GRAY, 1)
+text_c(810, 1040, "scheduled (all via run-hidden.vbs, no visible console)",
+       F_CAP, GRAY)
+tasks = [
+    (250, "Mem-Sweep \u00b7 10 min"),
+    (530, "Mem-Update \u00b7 07:07 git+propagate"),
+    (880, "Phone-Embed-Watchdog \u00b7 5 min"),
+    (1230, "Mem-Backup \u00b7 daily \u2192 /sdcard"),
+]
+for tx, tt in tasks:
+    text_c(tx, 1075, tt, F_SM, INK)
+
 # ---- footer ----
-d.text((20, H - 26), "docs\\memv2-arch.md  \u00b7  24.11.2026  \u00b7  opencode",
+d.text((20, H - 26), "docs\\memv2-arch.md  \u00b7  29.11.2026  \u00b7  opencode",
        font=F_SM, fill=GRAY)
 
-out = r"F:\AI\OLAMA\docs\memv2-arch.png"
-img.save(out)
-print("saved:", out, img.size)
+for out in (r"F:\AI\MEM\docs\memv2-arch.png",
+            r"F:\AI\OLAMA\docs\memv2-arch.png"):
+    img.save(out)
+    print("saved:", out, img.size)

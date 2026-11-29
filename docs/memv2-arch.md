@@ -1,6 +1,6 @@
 # MEMv2 — схема работы MCP stdio-сервера mem.py
 
-Дата: 16.10.2026 → актуализация 16.11.2026. Author: opencode.
+Дата: 16.10.2026 → актуализация 29.11.2026. Author: opencode.
 Контекст: `mem.py serve` (Фаза 2 закрыта встроенным решением, см. запись памяти `40@v1 memv2-mcp-serve`).
 
 ## 1. Компоненты и транспорт
@@ -59,7 +59,7 @@
                                 │
               телефон :5031 down? ──► мягкая деградация: mode=fts
                                 │
-              logs\*.md (артефакты) ──► fallback-поиск, если 0 хитов
+              logs\*.md + sessions\*.md (артефакты) ──► fallback, если 0 хитов
 ```
 
 ## 3. Ключевые свойства
@@ -69,6 +69,17 @@
 - **md — истина, БД — индекс**: `mem.py sync` пересобирает `memory.db` из файлов в любой момент.
 - **Многоисточность**: записи из opencode/Roo/CLI идут в одни и те же файлы — версии/supersedes не конфликтуют.
 - **Отказоустойчивость**: телефон упал → поиск FTS, записи без векторов (долив при следующем embed); ошибка тула → `isError`, сервер жив.
+
+## 3.5 Регулярные фоновые задачи (28.11)
+
+| Задача | Интервал | Что делает |
+|---|---|---|
+| `Mem-Sweep` | 10 мин (9:00–24:00, `run-hidden.vbs`) | обёртка `mem-sweep.ps1`: **экспорт сессий opencode** (`export-opencode-sessions.py`, `mode=ro`, пишет только при изменении) → `mem.py sweep` под одним embed-локом (embed-добивка + `art_vec` отчётов + doctor → `link-suggestions.md`) |
+| `Mem-Update` | 07:07 | git pull с гейтом «грязное дерево → SKIP», ff-only → `mem-propagate.ps1` разносит файлы по `propagate.txt` (формат `src::dst`), sha256-сверка |
+| `Phone-Embed-Watchdog` | 5 мин | форварды → health → latency → респавн; проверяет **embed-lock обоих проектов** (`MEMORY.md.embed.lock`, `mind.db.embed.lock`) перед латентностным пр-ом |
+| `Mem-Backup` | раз в сутки (гейт в watchdog) | автоскан всех `memory\` → tar.gz + MANIFEST на `/sdcard/mem-backup/`, verify по байтам, ротация ×3 |
+
+Экспорт сессий: provenance-хиты `logs/sessions/*.md` — +4/10 keyword-only, **10/10 с векторами** (запись `101@v2`).
 
 ## 4. Точки подключения
 
