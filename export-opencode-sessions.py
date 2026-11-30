@@ -30,7 +30,36 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-DB = Path(r"C:\Users\000\.local\share\opencode\opencode.db")
+
+def _db_candidates():
+    """opencode.db locations, most specific first. The old hard-coded
+    user-profile path silently skipped the export on any other machine or
+    user, despite this file being drop-in portable (review 30.11).
+    OPENCODE_DB / OPENCODE_DATA_DIR / --db win, then the XDG-style dir
+    opencode uses on every OS, then Windows per-user appdata."""
+    out = []
+    env_db = os.environ.get("OPENCODE_DB")
+    if env_db:
+        out.append(Path(env_db))
+    env_dir = os.environ.get("OPENCODE_DATA_DIR")
+    if env_dir:
+        out.append(Path(env_dir) / "opencode.db")
+    out.append(Path.home() / ".local" / "share" / "opencode" / "opencode.db")
+    for var in ("LOCALAPPDATA", "APPDATA"):
+        d = os.environ.get(var)
+        if d:
+            out.append(Path(d) / "opencode" / "opencode.db")
+    return out
+
+
+def default_db():
+    cands = _db_candidates()
+    for c in cands:
+        if c.is_file():
+            return c
+    return cands[0]
+
+
 CAP_FIRST = 1500
 CAP_LAST = 1500
 CAP_COMPACTION = 3000
@@ -88,13 +117,24 @@ def under_root(directory, root):
 
 
 def main():
-    root = Path(sys.argv[1]) if len(sys.argv) > 1 \
-        else Path(__file__).resolve().parent.parent
+    argv = sys.argv[1:]
+    db_override = None
+    if "--db" in argv:
+        i = argv.index("--db")
+        if i + 1 >= len(argv):
+            print("export: --db needs a PATH", file=sys.stderr)
+            return 2
+        db_override = Path(argv[i + 1])
+        del argv[i:i + 2]
+    db = db_override or default_db()
+    root = Path(argv[0]) if argv else Path(__file__).resolve().parent.parent
     out = root / "logs" / "sessions"
-    if not DB.is_file():
-        print("export: opencode.db not found, skipping")
+    if not db.is_file():
+        tried = ", ".join(str(c) for c in _db_candidates())
+        print(f"export: opencode.db not found - tried: {tried}; "
+              f"set OPENCODE_DB or pass --db PATH", file=sys.stderr)
         return 0
-    con = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True)
+    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
 
     sessions = {}

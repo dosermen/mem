@@ -19,6 +19,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -186,6 +187,32 @@ def parse_md(path):
     return fm, m.group(2)
 
 
+def _tmp_path(path):
+    """Unique sibling temp name. A fixed `.tmp-write` let two processes
+    (a command and the sweep) write the SAME temp file, so one os.replace
+    consumed the other's data and the loser died with FileNotFoundError
+    (review 30.11). The `.tmp` suffix also keeps the file out of
+    iter_memory_files (suffix check is .md)."""
+    return path.with_name(
+        f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+
+
+def _atomic_write(path, text):
+    """Write text via a unique temp file + os.replace: a crash/power loss
+    mid-write must never truncate the source-of-truth md. Raises OSError."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_path(path)
+    try:
+        tmp.write_text(text, encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def write_md(path, fm, body):
     lines = ["---"]
     for k, v in fm.items():
@@ -194,12 +221,7 @@ def write_md(path, fm, body):
     lines.append("")
     text = "\n".join(lines) + body.rstrip("\n") + "\n"
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # atomic: temp file + os.replace - a crash/power loss mid-write must
-        # never truncate the source-of-truth md (audit 16.11)
-        tmp = path.with_name(path.name + ".tmp-write")
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        os.replace(tmp, path)
+        _atomic_write(path, text)
     except OSError as e:
         print(f"mem.py: cannot write {path}: {e}", file=sys.stderr)
         raise SystemExit(1)
@@ -212,23 +234,21 @@ def fm_id(fm):
     return ids[0] if len(ids) == 1 else None
 
 
-def stamp_id(path, mem_id):
-    """Write/update the `id: N` line in an existing record's frontmatter.
-    Surgical line edit (keeps frontmatter lines that parse_md skips), same
-    atomic tmp+os.replace as write_md. Returns True when the file changed."""
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError):
-        return False
+def _set_fm_line(path, key, value):
+    """Surgical single-line edit in the frontmatter (keeps lines that
+    parse_md skips), atomic via _atomic_write. Returns True when the file
+    changed, False when the value was already correct / no frontmatter.
+    Raises OSError / UnicodeDecodeError on I/O failure."""
+    text = path.read_text(encoding="utf-8-sig")
     m = re.match(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*\r?\n?(.*)$",
                  text, re.S)
     if not m:
         return False
     lines = m.group(1).splitlines()
-    want = f"id: {int(mem_id)}"
+    want = f"{key}: {value}"
     for i, ln in enumerate(lines):
-        if re.match(r"^id\s*:", ln):
-            if ln.split(":", 1)[1].strip() == str(int(mem_id)):
+        if re.match(rf"^{re.escape(key)}\s*:", ln):
+            if ln.split(":", 1)[1].strip() == str(value):
                 return False          # already correct: no write, no mtime bump
             lines[i] = want
             break
@@ -236,14 +256,19 @@ def stamp_id(path, mem_id):
         lines.insert(0, want)
     # read_text already normalized newlines; write back LF like write_md
     text = "---\n" + "\n".join(lines) + "\n---\n" + m.group(2)
+    _atomic_write(path, text)
+    return True
+
+
+def stamp_id(path, mem_id):
+    """Write/update the `id: N` line in an existing record's frontmatter.
+    Returns True when the file changed; False on "already correct" OR a
+    failed write (the caller must tell them apart via fm_id, review 30.11)."""
     try:
-        tmp = path.with_name(path.name + ".tmp-write")
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        os.replace(tmp, path)
-    except OSError as e:
+        return _set_fm_line(path, "id", int(mem_id))
+    except (OSError, UnicodeDecodeError) as e:
         print(f"mem.py: cannot stamp id into {path}: {e}", file=sys.stderr)
         return False
-    return True
 
 
 def _next_id(db):
@@ -567,7 +592,32 @@ def db_sync_quiet():
 
 
 def cmd_sync(args):
+    """Public sync entry: an exception inside the transaction must roll
+    back explicitly - a half-applied index (rows dropped, FTS half-filled)
+    is worse than a stale one (review 30.11). Returns 0 on success, 1 when
+    the transaction was rolled back or a portable id could not be stamped."""
     db = open_db()
+    try:
+        return _cmd_sync_inner(db, args)
+    except sqlite3.Error as e:
+        try:
+            db.rollback()
+        except sqlite3.Error:
+            pass
+        print(f"sync: aborted, transaction rolled back: {e}",
+              file=sys.stderr)
+        return 1
+    except BaseException:
+        try:
+            db.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        db.close()
+
+
+def _cmd_sync_inner(db, args):
     # serialize writers: without this, two mem.py processes race on the
     # select-then-write INSERT (UNIQUE constraint failed) and the schema
     # steps above (round-2 audit). 30 s busy timeout backs it up.
@@ -700,6 +750,7 @@ def cmd_sync(args):
 
     # resolve supersedes -> parent_id (second pass over the cached parses)
     id_by_file = {r["file"]: r["id"] for r in db.execute("SELECT id,file FROM memories")}
+    healed = 0
     for f, parsed in parsed_by_rel.items():
         if not parsed:
             continue
@@ -720,6 +771,34 @@ def cmd_sync(args):
         if parent is not None:
             db.execute("UPDATE memories SET parent_id=? WHERE file=?",
                        (parent, f))
+            # crash recovery: update writes the new version FIRST and
+            # supersedes the old one SECOND (two atomic writes, not one
+            # transaction); a crash in between leaves TWO active versions
+            # in one chain. Files are the source of truth, so finish the
+            # interrupted step here - but only when both sides are active
+            # (a deleted/superseded child is not a fork) (review 30.11).
+            prow = db.execute(
+                "SELECT file,status FROM memories WHERE id=?",
+                (parent,)).fetchone()
+            if (prow and prow["status"] == "active"
+                    and prow["file"] != f
+                    and fm.get("status", "active") == "active"):
+                pparsed = parsed_by_rel.get(prow["file"])
+                if (pparsed
+                        and pparsed[0].get("status", "active") == "active"):
+                    try:
+                        if _set_fm_line(MEM_DIR / prow["file"], "status",
+                                        "superseded"):
+                            db.execute(
+                                "UPDATE memories SET status='superseded' "
+                                "WHERE id=?", (parent,))
+                            healed += 1
+                    except (OSError, UnicodeDecodeError) as e:
+                        print(f"sync: cannot heal interrupted update on "
+                              f"{prow['file']}: {e}", file=sys.stderr)
+    if healed:
+        print(f"sync: healed {healed} interrupted update(s) "
+              f"(old version superseded)")
 
     # drop rows for files that no longer exist (files are source of truth)
     for r in db.execute("SELECT id,file FROM memories").fetchall():
@@ -745,6 +824,7 @@ def cmd_sync(args):
     # After commit so only durable ids reach the files; before the DB_PATH
     # utime below so ensure_fresh never sees md newer than the db.
     stamped = 0
+    stamp_failed = []
     for f, parsed in parsed_by_rel.items():
         if not parsed or f not in id_by_file:
             continue
@@ -752,8 +832,20 @@ def cmd_sync(args):
             continue
         if stamp_id(MEM_DIR / f, id_by_file[f]):
             stamped += 1
+        else:
+            # stamp_id also returns False for "already correct" (skipped
+            # above), so only a still-missing/stale id is a real failure:
+            # the sync must not report success, or a full rebuild would
+            # silently renumber the record (review 30.11)
+            stamp_failed.append(f)
     if stamped:
         print(f"sync: stamped {stamped} record id(s) into frontmatter")
+    if stamp_failed:
+        print(f"sync: ERROR could not stamp portable id into "
+              f"{len(stamp_failed)} record(s): "
+              f"{', '.join(stamp_failed[:5])}"
+              f"{' ...' if len(stamp_failed) > 5 else ''} - ids may renumber "
+              f"on a full rebuild", file=sys.stderr)
     # first-run marker for ensure_fresh + fold the WAL into the main file so
     # the db mtime actually advances (audit 16.11: an uncheckpointed WAL hid
     # the mtime and every recall repeated the full sync while a reader held
@@ -796,7 +888,8 @@ def cmd_sync(args):
     write_index(db)  # MEMORY.md stays in sync automatically
     print(f"sync: {stats['imported']} imported, {stats['skipped']} skipped, "
           f"db={n_total} (active={n_active}) -> {DB_PATH}")
-    db.close()
+    # the wrapper closes the connection; a failed stamp is a real failure
+    return 1 if stamp_failed else 0
 
 
 def fts_query(q):
@@ -1856,7 +1949,9 @@ def cmd_remember(args):
     path = cand
     write_md(path, fm, text)
     print(f"remember: wrote {rel(path)}")
-    cmd_sync(args)
+    rc = cmd_sync(args)
+    if rc:
+        return rc
     embed_missing_quiet()
     db = open_db()
     try:
@@ -1945,7 +2040,9 @@ def cmd_update(args):
               f"@v{ver + bumps}")
     finally:
         db.close()
-    cmd_sync(args)
+    rc = cmd_sync(args)
+    if rc:
+        return rc
     embed_missing_quiet()
     db = open_db()
     try:
@@ -1997,7 +2094,9 @@ def set_status(args, status):
         print(f"{status}: {rel(f)}")
     finally:
         db.close()
-    cmd_sync(args)
+    rc = cmd_sync(args)
+    if rc:
+        return rc
     embed_missing_quiet()
     return 0
 
@@ -2103,8 +2202,7 @@ def cmd_link(args):
                    (rel(f),)).fetchone()
     if not r:
         db.close()
-        cmd_sync(args)
-        return 0
+        return cmd_sync(args)
     # content untouched -> vectors stay valid; only refresh the related column
     db.execute("UPDATE memories SET related=? WHERE file=?",
                (",".join(str(i) for i in new), rel(f)))
@@ -2199,17 +2297,8 @@ def write_index(db):
                        f"| {one_line(cell)} |")
         out.append("")
     # atomic like write_md: a crash mid-write used to leave a truncated
-    # MEMORY.md behind (round-2 audit)
-    tmp = Path(str(INDEX_PATH) + ".tmp-write")
-    try:
-        tmp.write_text("\n".join(out), encoding="utf-8", newline="\n")
-        os.replace(tmp, INDEX_PATH)
-    except OSError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
+    # MEMORY.md behind (round-2 audit); unique temp name (review 30.11)
+    _atomic_write(INDEX_PATH, "\n".join(out))
     return len(rows)
 
 
