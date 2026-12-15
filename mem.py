@@ -148,6 +148,9 @@ EMBED_PORT = env_int("MEM_EMBED_PORT", 5031)
 # proxy used to swallow 127.0.0.1 requests and silently degrade recall).
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 W_BM25_V, W_RECENCY_V, W_IMPORTANCE_V, W_COS = 0.45, 0.20, 0.10, 0.25
+# vector-only candidates below this cosine are ignored (MIND parity: a loose
+# neighbour must not outvote a real lexical hit)
+HYBRID_MIN_COS = 0.30
 
 DEFAULT_LIMIT = 10
 DEFAULT_MAX_BYTES = 6000
@@ -1624,13 +1627,13 @@ def cmd_recall(args):
     # --no-vector promises ZERO network calls, so no fill either (audit).
     if not args.no_vector:
         embed_missing_quiet()
-    sql = """SELECT m.*, bm25(memories_fts) AS b
-             FROM memories_fts JOIN memories m ON m.id = memories_fts.mem_id
-             WHERE memories_fts MATCH ? AND m.status='active'"""
-    params = [q]
+    # type/path filters in one place: the vector-only candidates below must
+    # honor exactly the same filters as the FTS hits (parity with MIND)
+    cond = " AND m.status='active'"
+    cparams = []
     if args.type:
-        sql += " AND m.type=?"
-        params.append(args.type)
+        cond += " AND m.type=?"
+        cparams.append(args.type)
     if args.path:
         # rstrip BEFORE escaping: a trailing user % must become the wildcard
         # (escaped first it ended up as a dangling '\%' with no wildcard at
@@ -1638,41 +1641,73 @@ def cmd_recall(args):
         # '*' kept for backward compat with round-1 style prefixes.
         base = args.path.rstrip("*%")
         esc = base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        sql += " AND m.path LIKE ? ESCAPE '\\'"
-        params.append(esc + "%")
-    rows = db.execute(sql, params).fetchall()
+        cond += " AND m.path LIKE ? ESCAPE '\\'"
+        cparams.append(esc + "%")
+    sql = ("SELECT m.*, bm25(memories_fts) AS b"
+           " FROM memories_fts JOIN memories m ON m.id = memories_fts.mem_id"
+           " WHERE memories_fts MATCH ?" + cond)
+    rows = db.execute(sql, [q, *cparams]).fetchall()
+    fts_ids = {r["id"] for r in rows}
+    # embed the query ONCE, before the 0-hits branch: the vector sweep below
+    # can be the only reason a record is found at all, and the artifact
+    # fallback reuses the same embed (no second round-trip, sweep 15.12)
+    qvec = query_vec(args.query, args.no_vector)
+    cos_by_id = {}
+    n_extra = 0
+    if qvec is not None:
+        # one pass over ALL active vectors: cosine for the FTS hits (rerank)
+        # plus a top-up of records the lexicon missed entirely - a record
+        # phrased differently must still surface (mem mirror of MIND core.py
+        # vector-only candidates, HYBRID_MIN_COS)
+        try:
+            vec_rows = db.execute(
+                "SELECT v.mem_id, v.vec FROM mem_vec v"
+                " JOIN memories m ON m.id = v.mem_id"
+                " WHERE v.model=? AND m.status='active'",
+                (EMBED_MODEL,)).fetchall()
+        except sqlite3.Error:
+            vec_rows = []           # no vector table: pure FTS, no crash
+        extra = {}
+        for vr in vec_rows:
+            try:
+                c = cosine(qvec, unpack_vec(vr["vec"]))
+            except struct.error:
+                continue            # corrupt blob: skip, never crash
+            if vr["mem_id"] in fts_ids:
+                cos_by_id[vr["mem_id"]] = c
+            elif c >= HYBRID_MIN_COS:
+                extra[vr["mem_id"]] = c
+        if extra:
+            # one IN query for the whole top-up (audit: N+1)
+            qmarks = ",".join("?" * len(extra))
+            for m in db.execute(
+                f"SELECT m.* FROM memories m WHERE m.id IN ({qmarks})" + cond,
+                [*extra, *cparams]).fetchall():
+                cos_by_id[m["id"]] = extra[m["id"]]
+                rows.append(m)
+                n_extra += 1
     if not rows:
         print("recall: 0 hits")
-        # vector half needs the query embed even with 0 record hits
+        # vector sweep already ran above; the artifact fallback only needs
+        # the same qvec (no second embed round-trip)
         if not args.no_artifacts and args.limit > 0:
-            show_artifacts(args.query, args.limit, db,
-                           query_vec(args.query, args.no_vector))
+            show_artifacts(args.query, args.limit, db, qvec)
         db.close()
         return 0
     # Hybrid rerank: remote -> FTS. When the remote is down the caller gets
     # pure bm25/recency/importance and mode says so - no error.
-    qvec = query_vec(args.query, args.no_vector)
-    cos_by_id = {}
-    if qvec is not None:
-        # one IN query instead of one round-trip per hit (audit: N+1)
-        ids = [r["id"] for r in rows]
-        qmarks = ",".join("?" * len(ids))
-        for vr in db.execute(
-            f"SELECT mem_id, vec FROM mem_vec WHERE model=?"
-            f" AND mem_id IN ({qmarks})",
-            [EMBED_MODEL, *ids],
-        ).fetchall():
-            try:
-                cos_by_id[vr["mem_id"]] = cosine(qvec, unpack_vec(vr["vec"]))
-            except struct.error:
-                continue
-    bs = [r["b"] for r in rows]
-    bmin, bmax = min(bs), max(bs)
+    # bm25 min-max over FTS hits ONLY: a vector-only candidate has no bm25
+    # evidence and must not stretch the normalization range (MIND parity)
+    bs = [r["b"] for r in rows if r["id"] in fts_ids]
+    bmin, bmax = (min(bs), max(bs)) if bs else (0.0, 0.0)
     cs_vals = list(cos_by_id.values())
     cmin, cmax = (min(cs_vals), max(cs_vals)) if cs_vals else (0.0, 0.0)
     scored = []
     for r in rows:
-        bn = 1.0 if bmax == bmin else (bmax - r["b"]) / (bmax - bmin)
+        if r["id"] in fts_ids:
+            bn = 1.0 if bmax == bmin else (bmax - r["b"]) / (bmax - bmin)
+        else:
+            bn = 0.0              # vector-only candidate: no bm25 evidence
         rn = recency(r["updated_at"])
         inn = min(max(r["importance"], 1), 5) / 5.0
         if r["id"] in cos_by_id:
@@ -1698,8 +1733,12 @@ def cmd_recall(args):
         mode = "fts (remote server down)"   # down, or died mid-embed
     elif not cos_by_id:
         mode = "fts (no vectors yet)"       # remote OK, corpus not embedded
+    elif not fts_ids:
+        # every hit came from the vector sweep: FTS found nothing at all
+        mode = f"vector-only (remote, {n_extra})"
     elif len(cos_by_id) == len(rows):
-        mode = "hybrid (remote)"
+        mode = ("hybrid (remote)"
+                + (f" +{n_extra} vec-only" if n_extra else ""))
     else:
         mode = f"hybrid partial {len(cos_by_id)}/{len(rows)}"
 
