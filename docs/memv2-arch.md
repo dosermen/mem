@@ -1,6 +1,6 @@
 # MEMv2 — схема работы MCP stdio-сервера mem.py
 
-Дата: 16.10.2026 → актуализация 29.11.2026. Author: opencode.
+Дата: 16.10.2026 → актуализация 16.12.2026. Author: opencode.
 Контекст: `mem.py serve` (Фаза 2 закрыта встроенным решением, см. запись памяти `40@v1 memv2-mcp-serve`).
 
 ## 1. Компоненты и транспорт
@@ -18,7 +18,7 @@
  ┌──────────────────────────────────────────────────────────────┐
  │  mem.py serve   (MEMv2, только stdlib)                       │
  │  initialize → protocolVersion / capabilities / instructions  │
- │  tools/list → 9 схем (JSON Schema)                           │
+ │  tools/list → 12 схем (JSON Schema)                          │
  │  tools/call → _mcp_dispatch: Namespace + redirect_stdout     │
  │  ошибки → isError; не убивают сервер; SystemExit ловится     │
  └────────────────────────────┬─────────────────────────────────┘
@@ -69,6 +69,7 @@
 - **md — истина, БД — индекс**: `mem.py sync` пересобирает `memory.db` из файлов в любой момент.
 - **Многоисточность**: записи из opencode/Roo/CLI идут в одни и те же файлы — версии/supersedes не конфликтуют.
 - **Отказоустойчивость**: телефон упал → поиск FTS, записи без векторов (долив при следующем embed); ошибка тула → `isError`, сервер жив.
+- **Согласие и конкуренция (16.12, XMemo parity)**: `forget` без `confirm=true`/`--yes` возвращает только план (rc=2, консервативный дефолт); `update_memory` принимает `expected_version` (CAS, rc=3 при расхождении); `show` отдаёт read-receipt `sha256(id@v+content)[:16]`, `expect_receipt`/`--expect` отвергает устаревшее чтение (rc=3); `save_state`/`get_state`/`clear_state` — TTL-слот-хендов (`expires` прячется из recall, `state get` честно пишет EXPIRED/tombstoned).
 
 ## 3.5 Регулярные фоновые задачи (28.11)
 

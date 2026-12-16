@@ -100,7 +100,7 @@ for (name, cap), x in zip(clients, xs):
     text_c(x + cw // 2, cy + 68, cap, F_CAP, GRAY)
 
 # ---- Converging arrows + transport label ----
-mx1, my1, mx2, my2 = 250, 330, 1500, 545   # middle box
+mx1, my1, mx2, my2 = 250, 330, 1500, 560   # middle box
 for x in xs:
     arrow(x + cw // 2, cy + ch + 4, x + cw // 2 + (875 - (x + cw // 2)) * 0.85,
           my1 - 6, BLUE, 3)
@@ -111,21 +111,25 @@ box(mx1, my1, mx2, my2, (220, 233, 249), BLUE, 4)
 text_c((mx1 + mx2) // 2, my1 + 34,
        "mem.py serve  \u2014  MCP stdio server (Python stdlib only)", F_BOX)
 
+# 12 tools; two centered rows (one row of 12 overflows the box)
 chips = ["remember", "recall", "search", "update_memory", "forget",
-         "restore", "list", "show", "link"]
-widths = [len(c) * 11 + 40 for c in chips]
-total = sum(widths) + 12 * (len(chips) - 1)
-cx = (mx1 + mx2) // 2 - total // 2
+         "restore", "list", "show", "link", "save_state", "get_state",
+         "clear_state"]
 chip_y = my1 + 72
-for c, w in zip(chips, widths):
-    d.rounded_rectangle([cx, chip_y, cx + w, chip_y + 42], radius=21,
-                        fill="white", outline=BLUE, width=2)
-    text_c(cx + w // 2, chip_y + 21, c, F_CHIP, BLUE)
-    cx += w + 12
-text_c((mx1 + mx2) // 2, my1 + 148,
+for row in (chips[:6], chips[6:]):
+    widths = [len(c) * 11 + 40 for c in row]
+    total = sum(widths) + 12 * (len(row) - 1)
+    cx = (mx1 + mx2) // 2 - total // 2
+    for c, w in zip(row, widths):
+        d.rounded_rectangle([cx, chip_y, cx + w, chip_y + 42], radius=21,
+                            fill="white", outline=BLUE, width=2)
+        text_c(cx + w // 2, chip_y + 21, c, F_CHIP, BLUE)
+        cx += w + 12
+    chip_y += 54
+text_c((mx1 + mx2) // 2, my1 + 174,
        "tools/call \u2192 _mcp_dispatch \u2192 same cmd_* functions as CLI",
        F_CAP, GRAY)
-text_c((mx1 + mx2) // 2, my1 + 176,
+text_c((mx1 + mx2) // 2, my1 + 202,
        "artifacts: logs\\*.md + sessions\\*.md  \u00b7  "
        "MEM_ARTIFACTS_SKIP", F_CAP, GRAY)
 

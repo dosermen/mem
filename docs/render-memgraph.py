@@ -4,7 +4,9 @@
 Reads memory.db (id, file, type, status, version, related, importance),
 draws active records grouped by type in columns, edges = related links.
 Orphans (no links either way) are marked. Re-run after memory changes:
-    python docs/render-memgraph.py
+    python docs/render-memgraph.py [path/to/memory.db]
+Default db is this repo's memory/memory.db; pass another path to render
+a different store (e.g. the MCP production db).
 Output: docs/mem-graph.png
 """
 import math
@@ -21,7 +23,7 @@ except ImportError:
     from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
-DB = ROOT / "memory" / "memory.db"
+DB = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "memory" / "memory.db"
 OUT = ROOT / "docs" / "mem-graph.png"
 
 TYPE_COLOR = {

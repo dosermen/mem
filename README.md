@@ -35,17 +35,19 @@ python mem.py recall "запрос"   # поиск
 
 | Команда | Что делает |
 |---|---|
-| `recall "запрос" [--limit 10] [--max-bytes 6000] [--type semantic] [--path memory/semantic] [--json] [--no-vector] [--no-artifacts]` | поиск: bm25 + recency + importance (+ cosine, если настроен embedding-сервер); только active; бюджет тела выдачи 6000 B (`--max-bytes`); цитата `id@vN`; `--path` — фильтр по префиксу namespace; `--json` — машиночитаемый вывод (**кроме 0 хитов**: там обычный `recall: 0 hits` + артефакты); `--no-vector` — чистый FTS5 **без единого сетевого вызова** (в т.ч. без доливки векторов); при 0/мало хитов — догон keyword-поиском по `logs\**\*.md` (рекурсивно; отчёты-артефакты, отключение: `--no-artifacts` / `MEM_ARTIFACTS=0`, свой каталог: `MEM_ARTIFACTS_DIR`) |
+| `recall "запрос" [--limit 10] [--max-bytes 6000] [--type semantic] [--path memory/semantic] [--json] [--no-vector] [--no-artifacts] [--offset N] [--since ГГГГ-ММ-ДД] [--until ГГГГ-ММ-ДД] [--explain]` | поиск: bm25 + recency + importance (+ cosine, если настроен embedding-сервер); только active; бюджет тела выдачи 6000 B (`--max-bytes`); цитата `id@vN`; `--path` — фильтр по префиксу namespace; `--json` — машиночитаемый вывод (**кроме 0 хитов**: там обычный `recall: 0 hits` + артефакты); `--no-vector` — чистый FTS5 **без единого сетевого вызова** (в т.ч. без доливки векторов); при 0/мало хитов — догон keyword-поиском по `logs\**\*.md` (рекурсивно; отчёты-артефакты, отключение: `--no-artifacts` / `MEM_ARTIFACTS=0`, свой каталог: `MEM_ARTIFACTS_DIR`); `--offset` — пагинация: пропуск топ-N **после ранжирования** (порядок стабилен между страницами); `--since/--until` — окно по `updated_at` (включительно); `--explain` — строка `[explain]` + `[why]` под каждым хитом (веса bm25/recency/imp/cosine и активные фильтры) |
 | `remember "текст" [--file путь] --type semantic --path memory/semantic/x [--name stem] [--importance 3] [--author opencode] [--related 12,15] [--no-auto-related]` | новая запись (авто-sync + авто-эмбеддинг); если `--related` не задан — авто-связи: cosine top-3 по вектору новой записи (`MEM_RELATED_TOP`, порог `MEM_RELATED_MIN=0.55`, off: `MEM_RELATED=0`), печать `related auto: ...`; **авто-связи работают только если remote жив в момент remember** (нет вектора → нет cosine-кандидатов); авто-связи пишутся в тот же файл **без новой версии**. **`--file`** (или `-` = stdin) — текст из UTF-8 файла вместо аргумента: обходит кавычки/`$`/backtick в PowerShell-inline; ровно один источник (текст ИЛИ `--file`) |
-| `update <id\|файл> "новый текст" [--file путь] [--importance N] [--related 12,15]` | новая версия: старая -> superseded, новая active (НЕ перезапись); без `--related` связи переносятся сами; `--file` — как у remember |
-| `forget <id\|файл>` / `restore <id>` | tombstone / возврат (удаление обратимо) |
-| `list [--status active\|superseded\|deleted] [--type episodic]` | список записей; **без `--status` — ВСЕ статусы**, включая `deleted` |
-| `show <id\|файл>` | одна запись целиком |
+| `update <id\|файл> "новый текст" [--file путь] [--importance N] [--related 12,15] [--expected-version N]` | новая версия: старая -> superseded, новая active (НЕ перезапись); без `--related` связи переносятся сами; `--file` — как у remember; `--expected-version N` — CAS: rc=3 `conflict`, если запись уже не vN (защита от гонки «прочитал → перезаписал»); вернуть можно из `show`/`recall` |
+| `forget <id\|файл> [--yes]` / `restore <id>` | tombstone / возврат (удаление обратимо). **Consent-гард**: без `--yes` `forget` только печатает план `forget plan (NOT applied)` и возвращает rc=2 — деструктивное по умолчанию не выполняется; `--yes` — применить |
+| `list [--status active\|superseded\|deleted] [--type episodic] [--offset N] [--limit N]` | список записей; **без `--status` — ВСЕ статусы**, включая `deleted`; `--offset/--limit` — пагинация с футером `1-10 of 232` |
+| `show <id\|файл> [--expect RECEIPT]` | одна запись целиком + **read-receipt** `receipt:` = `sha256(id@vN+content)[:16]` — доказывает, какую версию читали; `--expect <receipt>` — rc=3 `stale receipt`, если запись с тех пор изменилась (в т.ч. md поправили руками без бампа версии), тело не показывается |
 | `link <id\|файл> [12 15] [--off]` | связи записи: без ids — показ (исходящие `->` + входящие `<-`); с ids — добавить/снять у СУЩЕСТВУЮЩЕЙ записи без новой версии (правит только `related`); alias `links` |
-| `sync` | пересобрать БД из md (md = source of truth; БД всегда восстановима); **portable ids**: штампует `id: N` во frontmatter каждой записи — id и `related` переживают полную пересборку БД (WARNING только для легаси-файлов без `id:`; конфликт чужого id → переназначение + предупреждение) |
+| `state set <имя> [текст] [--value ...] [--file путь] [--ttl-days 14]` / `state get <имя> [--key K]` / `state clear <имя>` | **TTL-слот-хендов** (XMemo state-модель): одна working-запись на имя в `memory/state/<имя>.md` с `state-key`/`expires` во frontmatter; `set` заменяет без superseded-цепочки и обновляет срок; `--ttl-days 0` — бессрочно; просроченные слоты **скрыты из recall**; `get` честно пишет `[EXPIRED]`/tombstoned и rc=1, `--key` — проверка ключа |
+| `sync [--dry-run]` | пересобрать БД из md (md = source of truth; БД всегда восстановима); `--dry-run` — печатает план new/changed/removed/unparseable **без записи** (сухой прогон перед боевым); **portable ids**: штампует `id: N` во frontmatter каждой записи — id и `related` переживают полную пересборку БД (WARNING только для легаси-файлов без `id:`; конфликт чужого id → переназначение + предупреждение) |
 | `embed [--force]` | наполнить вектора (нужен embedding-сервер) |
+| `sweep [--dry-run]` | плановое обслуживание одним замком: вектора записей + кандидаты связей + вектора артефактов (rc=1 = отложено, повторить позже); `--dry-run` — только счётчики, без лока/сети/записи |
 | `index` | перегенерировать MEMORY.md (sync делает это уже сам) |
-| `serve` | MCP stdio-сервер (MEMv2): инструменты памяти для агентов — `remember/recall/search/update_memory/forget/restore/list/show/link`; корень проекта определяется иначе, чем у CLI (см. «Встраивание в любой проект») |
+| `serve` | MCP stdio-сервер (MEMv2): **12 инструментов** — `remember/recall/search/update_memory/forget/restore/list/show/link/save_state/get_state/clear_state`; на стороне MCP работают те же гарантии, что и в CLI: `recall` принимает `explain/since/until/offset`, `update_memory` — `expected_version` (CAS), `forget` — без `confirm=true` возвращает только план, `show` — read-receipt + `expect_receipt`; корень проекта определяется иначе, чем у CLI (см. «Встраивание в любой проект») |
 
 recall/list/show/link (и alias `links`) **сами** пересинхронизируют БД, если md
 менялись руками: правки md новее БД, ручные удаления md (строки без файла) и
@@ -65,7 +67,11 @@ recall/list/show/link (и alias `links`) **сами** пересинхрониз
 - Записывать/обновлять/удалять ТОЛЬКО через remember/update/forget — не править md
   руками (текст подтягивается при следующем recall/sync; вектор доливается, если
   запись новая или изменилось frontmatter `updated` — правка **тела** оставляет
-  старый вектор, тогда `embed --force`).
+  старый вектор, тогда `embed --force`). `forget` — всегда с `--yes`: без него
+  печатается только план (rc=2), деструктивное по умолчанию не выполняется.
+- Хендов между сессиями/раундами — слот `state set/get` (TTL по умолчанию 14 дней,
+  просроченный слот сам прячется из recall): то, что переживает сессию явно, а не
+  «пусть найдёт recall».
 - Инлайн-кавычки ломают PowerShell — «гадкий» текст (`"`/`'`/`$`/backtick,
   многострочный, длиннее ~2 строк) всегда через файл: данные → `write` + `--file`,
   логика → скрипт `.ps1`/`.py` запуском короткой командой; инлайном — только
