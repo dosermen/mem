@@ -3,10 +3,11 @@
 # Portable: drop this folder anywhere (e.g. <project>\MEM\), data lives in ./memory\.
 # Requires Python >= 3.10 (write_text newline=, Path.is_relative_to).
 # md files stay the source of truth; memory.db is a rebuildable index (mem.py sync).
-# Commands: sync | embed | sweep | recall | remember | update | forget | restore | list | show | link (alias: links) | index | serve (MCP stdio, MEMv2)
+# Commands: sync | embed | sweep | recall | remember | update | forget | restore | list | show | link (alias: links) | state | index | serve (MCP stdio, MEMv2)
 # Env: MEM_EMBED_URL (default http://127.0.0.1:5031/v1/embeddings),
 #      MEM_EMBED_MODEL (default Qwen3-Embedding-0.6B). Without server: FTS5-only.
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -21,7 +22,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # Single portable mem.py for any project (user decision 15.11).
@@ -379,7 +380,8 @@ _MEMORIES_DDL = """CREATE TABLE IF NOT EXISTS memories(
             session TEXT DEFAULT '',
             created_at TEXT DEFAULT '',
             updated_at TEXT DEFAULT '',
-            related TEXT DEFAULT ''
+            related TEXT DEFAULT '',
+            expires TEXT DEFAULT ''
         )"""
 
 
@@ -419,6 +421,17 @@ def _db_init(db):
         return cols
 
     cols = _retry_schema(_add_related)
+    # Migration: TTL expiry for state slots (state set --ttl-days). Empty
+    # string = never expires, so plain records are unaffected and recall
+    # can filter expired slots in SQL (XMemo save-state parity).
+    def _add_expires():
+        cols = [r["name"] for r in db.execute("PRAGMA table_info(memories)")]
+        if "expires" not in cols:
+            db.execute("ALTER TABLE memories ADD COLUMN expires TEXT "
+                       "DEFAULT ''")
+        return cols
+
+    _retry_schema(_add_expires)
     # Recovery: a crash mid-rebuild used to leave memories_old orphaned and
     # the index silently half-empty (round-2 audit). md files are the source
     # of truth, so copy anything missing back and drop the shadow table.
@@ -594,6 +607,65 @@ def db_sync_quiet():
     return open_db()
 
 
+def _sync_dry_plan(db):
+    """sync --dry-run: report what a sync WOULD do (new/changed/removed/
+    unparseable rows) without writing anything - plan first, apply later
+    (XMemo plan-runner parity). Record rows only: id stamping and
+    interrupted-update healing are not simulated."""
+    seen = set()
+    new, changed, bad = [], [], 0
+    for p in iter_memory_files():
+        f = rel(p)
+        seen.add(f)
+        parsed = parse_md(p)
+        if not parsed or "type" not in parsed[0] or "path" not in parsed[0]:
+            bad += 1
+            continue
+        fm, body = parsed
+        try:
+            importance = int(fm.get("importance", "3"))
+        except ValueError:
+            importance = 3
+        created = fm.get("created", fm.get("updated", ""))
+        # same field order as the sync UPDATE/VALUES tuples below
+        want = (fm["path"], fm["type"], body.strip(),
+                fm.get("status", "active"),
+                parse_version(fm.get("version", "1")), importance,
+                fm.get("author", ""), fm.get("session", ""), created,
+                fm.get("updated", ""),
+                ",".join(str(i) for i in parse_ids(fm.get("related", ""))),
+                fm.get("expires", ""))
+        row = db.execute("SELECT * FROM memories WHERE file=?",
+                         (f,)).fetchone()
+        if row is None:
+            new.append(f)
+            continue
+        have = (row["path"], row["type"], row["content"], row["status"],
+                row["version"], row["importance"], row["author"],
+                row["session"], row["created_at"], row["updated_at"],
+                row["related"] or "", row["expires"] or "")
+        if want != have:
+            changed.append(f)
+    removed = [r["file"] for r in db.execute("SELECT file FROM memories")
+               if r["file"] not in seen]
+
+    def _brief(label, items):
+        if not items:
+            return
+        shown = ", ".join(items[:5])
+        more = f" ... (+{len(items) - 5})" if len(items) > 5 else ""
+        print(f"  {label}: {shown}{more}")
+
+    n_total = db.execute("SELECT COUNT(*) c FROM memories").fetchone()["c"]
+    print(f"sync --dry-run: {len(new)} new, {len(changed)} changed, "
+          f"{len(removed)} removed, {bad} unparseable (db has {n_total})")
+    _brief("new", new)
+    _brief("changed", changed)
+    _brief("removed", removed)
+    print("sync --dry-run: no changes written")
+    return 0
+
+
 def cmd_sync(args):
     """Public sync entry: an exception inside the transaction must roll
     back explicitly - a half-applied index (rows dropped, FTS half-filled)
@@ -601,6 +673,10 @@ def cmd_sync(args):
     the transaction was rolled back or a portable id could not be stamped."""
     db = open_db()
     try:
+        if getattr(args, "dry_run", False):
+            # read-only plan: no BEGIN IMMEDIATE, no writes (db_sync_quiet
+            # passes args=None -> getattr default False keeps old behavior)
+            return _sync_dry_plan(db)
         return _cmd_sync_inner(db, args)
     except sqlite3.Error as e:
         try:
@@ -691,9 +767,10 @@ def _cmd_sync_inner(db, args):
         updated = fm.get("updated", "")
         created = fm.get("created", updated)
         related = ",".join(str(i) for i in parse_ids(fm.get("related", "")))
+        expires = fm.get("expires", "")
         vals = (fm["path"], fm["type"], body.strip(), status, version,
                 importance, fm.get("author", ""), fm.get("session", ""),
-                created, updated, related)
+                created, updated, related, expires)
         want = fm_id(fm)   # P1: frontmatter id is authoritative for NEW rows
         # select-then-write, NOT ON CONFLICT DO UPDATE: an UPSERT that hits
         # the file conflict still allocates a rowid first and bumps
@@ -712,7 +789,8 @@ def _cmd_sync_inner(db, args):
                 db.execute(
                     """UPDATE memories SET path=?,type=?,content=?,status=?,
                          version=?,importance=?,author=?,session=?,
-                         created_at=?,updated_at=?,related=? WHERE file=?""",
+                         created_at=?,updated_at=?,related=?,expires=?
+                         WHERE file=?""",
                     (*vals, f))
             else:
                 if want is not None:
@@ -730,15 +808,15 @@ def _cmd_sync_inner(db, args):
                     db.execute(
                         """INSERT INTO memories(id,file,path,type,content,
                              status,version,importance,author,session,
-                             created_at,updated_at,related)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                             created_at,updated_at,related,expires)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (want, f, *vals))
                 else:
                     db.execute(
                         """INSERT INTO memories(file,path,type,content,status,
                              version,importance,author,session,created_at,
-                             updated_at,related)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                             updated_at,related,expires)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (f, *vals))
         except sqlite3.IntegrityError:
             # lost a race to a peer that inserted the same file between our
@@ -747,7 +825,8 @@ def _cmd_sync_inner(db, args):
             db.execute(
                 """UPDATE memories SET path=?,type=?,content=?,status=?,
                      version=?,importance=?,author=?,session=?,
-                     created_at=?,updated_at=?,related=? WHERE file=?""",
+                     created_at=?,updated_at=?,related=?,expires=?
+                     WHERE file=?""",
                 (*vals, f))
         stats["imported"] += 1
 
@@ -1567,6 +1646,58 @@ def doctor_links(db):
     return len(sugg), True
 
 
+def _artifact_plan(db):
+    """Read-only twin of the embed_artifacts bookkeeping: (stale, gone)
+    report counts with zero writes - no deletes, no embeds (sweep --dry-run).
+    Comparison logic mirrors embed_artifacts exactly (mtime+model pair)."""
+    root = artifacts_dir()
+    if root is None:
+        return 0, 0
+    try:
+        files = [f for f in root.rglob("*")
+                 if f.is_file() and f.suffix.lower() == ".md"]
+    except OSError:
+        files = []
+    live = {}
+    for f in files:
+        try:
+            rp = str(f.relative_to(root))
+        except ValueError:
+            continue
+        if skip_artifact(rp):
+            continue
+        try:
+            live[rp] = int(f.stat().st_mtime)
+        except OSError:
+            continue
+    stored = {}
+    for row in db.execute(
+            "SELECT relpath, mtime, model FROM art_vec GROUP BY relpath"):
+        stored[row["relpath"]] = (row["mtime"], row["model"])
+    gone = len(set(stored) - set(live))
+    stale = sum(1 for rp in live
+                if stored.get(rp) != (live[rp], EMBED_MODEL))
+    return stale, gone
+
+
+def _sweep_dry_plan():
+    """sweep --dry-run: local counts only - NO embed lock, NO network probe,
+    NO writes. Uses plain open_db (not ensure_fresh) so the plan itself can
+    never trigger a hidden sync. Link suggestions are not simulated because
+    doctor_links writes logs/link-suggestions.md."""
+    db = open_db()
+    try:
+        pending = len(_pending_rows(db))
+        stale, gone = _artifact_plan(db)
+    finally:
+        db.close()
+    print(f"sweep --dry-run: {pending} record vector(s) pending, "
+          f"{stale} report(s) stale, {gone} removed report(s) to drop")
+    print("sweep --dry-run: link suggestions not simulated; "
+          "no changes written")
+    return 0
+
+
 def cmd_sweep(args):
     """Scheduled maintenance (wrapper runs it every 10 min, gated 9:00-24:00
     - the phone is off after midnight): 1) fill/refresh record vectors,
@@ -1575,6 +1706,8 @@ def cmd_sweep(args):
     whole run. Doctor runs before artifacts so link-suggestions.md is
     vectorized in the same pass. rc=1 when something was deferred (remote
     down): nothing is started locally, a later run fills the rest."""
+    if getattr(args, "dry_run", False):
+        return _sweep_dry_plan()
     db = ensure_fresh(open_db())
     with embed_lock() as locked:
         if not locked:
@@ -1614,12 +1747,34 @@ def query_vec(query, no_vector):
         return None
 
 
+def _date_arg(raw, flag):
+    """--since/--until value -> 'YYYY-MM-DD' for lexicographic SQL compare
+    (updated_at is date-granular). Accepts a date or an RFC3339 timestamp
+    (truncated to its date part). None when unset, ValueError on garbage."""
+    if raw is None:
+        return None
+    s = str(raw).strip()[:10]
+    try:
+        return date.fromisoformat(s).isoformat()
+    except ValueError:
+        raise ValueError(f"{flag}: expected YYYY-MM-DD, got {raw!r}")
+
+
 def cmd_recall(args):
     # validate the query BEFORE any work: an empty query used to run a 3 s
     # health probe + possible embed first, then bail (round-2 audit)
     q = fts_query(args.query)
     if not q:
         print("recall: empty query")
+        return 1
+    try:
+        since = _date_arg(getattr(args, "since", None), "--since")
+        until = _date_arg(getattr(args, "until", None), "--until")
+    except ValueError as e:
+        print(f"recall: {e}")
+        return 1
+    if since and until and since > until:
+        print(f"recall: --since {since} is after --until {until}")
         return 1
     db = ensure_fresh(open_db())
     # Direct md edits bypass remember/update: refill stale/missing vectors
@@ -1643,6 +1798,20 @@ def cmd_recall(args):
         esc = base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         cond += " AND m.path LIKE ? ESCAPE '\\'"
         cparams.append(esc + "%")
+    # time window on updated_at: date-granular, inclusive on both ends
+    # (XMemo recall --since/--until parity)
+    if since:
+        cond += " AND m.updated_at>=?"
+        cparams.append(since)
+    if until:
+        cond += " AND m.updated_at<=?"
+        cparams.append(until)
+    # TTL'd state slots past their expiry are not active context: hidden
+    # from recall until `state set` refreshes them, while `state get`
+    # still reports them as expired (never silent). Applied to BOTH the
+    # FTS cond and the vector top-up (they share this string).
+    cond += " AND (m.expires IS NULL OR m.expires='' OR m.expires>=?)"
+    cparams.append(today())
     sql = ("SELECT m.*, bm25(memories_fts) AS b"
            " FROM memories_fts JOIN memories m ON m.id = memories_fts.mem_id"
            " WHERE memories_fts MATCH ?" + cond)
@@ -1703,6 +1872,7 @@ def cmd_recall(args):
     cs_vals = list(cos_by_id.values())
     cmin, cmax = (min(cs_vals), max(cs_vals)) if cs_vals else (0.0, 0.0)
     scored = []
+    comp = {}                    # id -> (bn, rn, inn, cn|None, weights) for --explain
     for r in rows:
         if r["id"] in fts_ids:
             bn = 1.0 if bmax == bmin else (bmax - r["b"]) / (bmax - bmin)
@@ -1721,10 +1891,19 @@ def cmd_recall(args):
                 cn = (c - cmin) / (cmax - cmin)
             score = (W_BM25_V * bn + W_RECENCY_V * rn
                      + W_IMPORTANCE_V * inn + W_COS * cn)
+            comp[r["id"]] = (bn, rn, inn, cn,
+                             (W_BM25_V, W_RECENCY_V, W_IMPORTANCE_V, W_COS))
         else:
             score = W_BM25 * bn + W_RECENCY * rn + W_IMPORTANCE * inn
+            comp[r["id"]] = (bn, rn, inn, None,
+                             (W_BM25, W_RECENCY, W_IMPORTANCE))
         scored.append((score, r))
     scored.sort(key=lambda x: -x[0])
+    # pagination: skip the top N hits AFTER ranking, so page order is stable
+    # across --offset windows (XMemo offset/limit parity)
+    offset = max(0, getattr(args, "offset", 0) or 0)
+    if offset:
+        scored = scored[offset:]
     if args.no_vector:
         mode = "fts (--no-vector)"
     elif not EMBED_REMOTE:
@@ -1741,6 +1920,37 @@ def cmd_recall(args):
                 + (f" +{n_extra} vec-only" if n_extra else ""))
     else:
         mode = f"hybrid partial {len(cos_by_id)}/{len(rows)}"
+
+    explain = getattr(args, "explain", False)
+    if explain:
+        bits = [f"query={args.query!r}", f"mode={mode}",
+                f"hits={len(rows)} (fts {len(fts_ids)}, vec-only {n_extra})"]
+        if since:
+            bits.append(f"since={since}")
+        if until:
+            bits.append(f"until={until}")
+        if args.type:
+            bits.append(f"type={args.type}")
+        if args.path:
+            bits.append(f"path={args.path}")
+        if offset:
+            bits.append(f"offset={offset}")
+        print("[explain] " + " ".join(bits))
+
+    def why_line(score, r):
+        # one line per hit: which terms produced the score and with which
+        # weights (XMemo explain_memory parity)
+        c_ = comp.get(r["id"])
+        if not c_:
+            return None
+        bn_, rn_, inn_, cn_, w_ = c_
+        s = (f"bm25 {bn_:.2f}*{w_[0]:.2f} + recency {rn_:.2f}*{w_[1]:.2f}"
+             f" + imp {inn_:.2f}*{w_[2]:.2f}")
+        if cn_ is not None:
+            s += f" + cos {cn_:.2f}*{w_[3]:.2f}"
+        else:
+            s += " (no cosine: fts-only hit)"
+        return f"[why] {score:.3f} = {s}"
 
     budget = args.max_bytes
     shown = 0
@@ -1761,12 +1971,15 @@ def cmd_recall(args):
                     budget = 0
                 else:
                     budget -= len(enc)
-            out.append({"id": r["id"], "at": f"{r['id']}@v{r['version']}",
-                        "score": round(score, 4), "type": r["type"],
-                        "path": r["path"], "file": r["file"],
-                        "updated": r["updated_at"], "importance": r["importance"],
-                        "related": out_ids, "related_from": inc_ids,
-                        "content": body})
+            entry = {"id": r["id"], "at": f"{r['id']}@v{r['version']}",
+                     "score": round(score, 4), "type": r["type"],
+                     "path": r["path"], "file": r["file"],
+                     "updated": r["updated_at"], "importance": r["importance"],
+                     "related": out_ids, "related_from": inc_ids,
+                     "content": body}
+            if explain:
+                entry["why"] = why_line(score, r)
+            out.append(entry)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         db.close()
         return 0
@@ -1776,6 +1989,10 @@ def cmd_recall(args):
             print(f"\n[{score:.3f}] {r['id']}@v{r['version']} {r['type']} "
                   f"{r['path']} ({r['updated_at']}, imp {r['importance']}) "
                   f"-> {r['file']} [budget exhausted]")
+            if explain:
+                w = why_line(score, r)
+                if w:
+                    print(w)
             shown += 1          # a header was printed: count it (audit)
             continue
         encoded = body.encode("utf-8")
@@ -1788,6 +2005,10 @@ def cmd_recall(args):
         print(f"\n[{score:.3f}] {r['id']}@v{r['version']} {r['type']} "
               f"{r['path']} ({r['updated_at']}, imp {r['importance']}) "
               f"-> {r['file']}")
+        if explain:
+            w = why_line(score, r)
+            if w:
+                print(w)
         print(body)
         out_ids, inc_ids = links_of(db, r["id"])
         if out_ids or inc_ids:
@@ -2040,6 +2261,13 @@ def cmd_update(args):
                   f"for a tombstone)")
             return 1
         ver = parse_version(fm.get("version", "1"))
+        # CAS: the caller read vN and must not overwrite a vN+1 written in
+        # between (XMemo expected_version parity). rc=3 = version conflict.
+        exp = getattr(args, "expected_version", None)
+        if exp is not None and int(exp) != ver:
+            print(f"update: conflict: expected v{exp}, current v{ver} "
+                  f"({old_rel}); re-read (show) and retry")
+            return 3
         new_fm = dict(fm)
         # P1: the new version is a NEW row with its own id - copying the old
         # id would make two files claim one id (sync would reassign it)
@@ -2141,6 +2369,34 @@ def set_status(args, status):
 
 
 def cmd_forget(args):
+    """Tombstone with a consent guard (XMemo confirm parity): without an
+    explicit yes this only PRINTS the plan - destructive operations must
+    never run by default (rc=2 = confirmation required)."""
+    if not (getattr(args, "yes", False) or getattr(args, "confirm", False)):
+        db = ensure_fresh(open_db())
+        try:
+            f = find_file(db, args.target)
+            if not f:
+                print(f"forget: not found: {args.target}")
+                return 1
+            r = db.execute("SELECT * FROM memories WHERE file=?",
+                           (rel(f),)).fetchone()
+            if not r:
+                print(f"forget: not in db, run sync ({rel(f)})")
+                return 1
+            print(f"forget plan (NOT applied): {r['id']}@v{r['version']} "
+                  f"[{r['status']}] {r['type']} {r['path']} "
+                  f"({r['updated_at']}) -> {r['file']}")
+            if r["status"] == "deleted":
+                print("forget: already tombstoned")
+            else:
+                print("forget: recall will stop returning it; restore can "
+                      "bring it back")
+        finally:
+            db.close()
+        print("forget: confirmation required - re-run with --yes (CLI) "
+              "/ confirm=true (MCP)")
+        return 2
     return set_status(args, "deleted")
 
 
@@ -2160,13 +2416,34 @@ def cmd_list(args):
             sql += " AND type=?"
             params.append(args.type)
         sql += " ORDER BY updated_at DESC, id DESC"
-        for r in db.execute(sql, params):
+        rows = db.execute(sql, params).fetchall()
+        offset = max(0, getattr(args, "offset", 0) or 0)
+        limit = getattr(args, "limit", None)
+        page = rows[offset:] if limit is None else rows[offset:offset + limit]
+        for r in page:
             print(f"{r['id']:>4} v{r['version']} {r['status']:<10} "
                   f"{r['type']:<10} {r['updated_at']} imp{r['importance']}  "
                   f"{r['path']}  <- {r['file']}")
+        if offset or limit is not None:
+            # pagination footer: without it "no output" is indistinguishable
+            # from "nothing matches past this page"
+            if page:
+                print(f"-- {offset + 1}-{offset + len(page)} of {len(rows)} "
+                      f"(offset {offset})")
+            else:
+                print(f"-- 0 of {len(rows)} shown (offset {offset} is past "
+                      "the end)")
     finally:
         db.close()
     return 0
+
+
+def read_receipt(mem_id, version, content):
+    """sha256(id@version + content), first 16 hex chars: a caller can later
+    prove WHICH version it read (XMemo read-receipt parity). Covers the
+    content too, so a direct md edit without a version bump is caught."""
+    return hashlib.sha256(
+        f"{mem_id}@v{version}\n{content}".encode("utf-8")).hexdigest()[:16]
 
 
 def cmd_show(args):
@@ -2182,9 +2459,20 @@ def cmd_show(args):
         print("not in db, run sync")
         db.close()
         return 1
+    rec = read_receipt(r["id"], r["version"], r["content"])
+    exp = (getattr(args, "expect", None) or "").strip()
+    if exp and exp != rec:
+        # stale read guard: refuse to display a version other than the one
+        # the caller already holds (rc=3, same class as update CAS)
+        print(f"show: stale receipt: expected {exp}, current {rec} "
+              f"({r['id']}@v{r['version']} changed since it was read); "
+              "re-read before acting on it")
+        db.close()
+        return 3
     print(f"{r['id']}@v{r['version']} [{r['status']}] {r['type']} {r['path']} "
           f"({r['updated_at']}, imp {r['importance']}, author {r['author']})")
     print(f"file: {r['file']}")
+    print(f"receipt: {rec}")
     if r["parent_id"]:
         print(f"supersedes id: {r['parent_id']}")
     out, inc = links_of(db, r["id"])
@@ -2293,6 +2581,137 @@ def cmd_links(args):
     return 0
 
 
+def state_path(stem):
+    return MEM_DIR / "state" / f"{stem}.md"
+
+
+def cmd_state(args):
+    """state set/get/clear - ONE TTL'd slot for handoff between sessions
+    (XMemo save-state parity). The slot is a plain `working` record with
+    state-key/state-ttl frontmatter, so sync/recall/MCP keep working
+    unchanged: recall hides it past `expires`, while `state get` always
+    reports expired status (never silent). set REPLACES the slot instead
+    of superseding it - a state chain would rot into tombstones."""
+    if args.state_cmd == "set":
+        stem = safe_stem(args.name)
+        if stem is None:
+            print(f"state set: bad name (bare stem only): {args.name!r}",
+                  file=sys.stderr)
+            return 2
+        if args.ttl_days < 0:
+            print(f"state set: --ttl-days must be >= 0, got {args.ttl_days}",
+                  file=sys.stderr)
+            return 2
+        if args.value is not None:
+            if args.text is not None or args.file:
+                print("state set: pass the text once (positional, --value "
+                      "or --file)", file=sys.stderr)
+                return 2
+            args.text = args.value
+        text = resolve_text(args, "state set")
+        if text is None:
+            return 2
+        text = text.strip()
+        if not text:
+            print("state set: empty text", file=sys.stderr)
+            return 2
+        f = state_path(stem)
+        parsed = parse_md(f) if f.is_file() else None
+        now = today()
+        if parsed:
+            fm = parsed[0]
+        else:
+            fm = {"type": "working", "path": f"memory/state/{stem}"}
+        for k in ("status", "version", "parent", "related"):
+            fm.pop(k, None)          # replace, never chain (see docstring)
+        fm["type"] = "working"
+        fm["path"] = f"memory/state/{stem}"
+        fm["state-key"] = stem
+        fm["state-ttl"] = str(args.ttl_days)
+        fm["importance"] = "3"
+        fm["author"] = "opencode"
+        fm["created"] = fm.get("created", now) or now
+        fm["updated"] = now
+        fm["expires"] = ((date.today() + timedelta(days=args.ttl_days))
+                         .isoformat() if args.ttl_days else "")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        write_md(f, fm, text + "\n")
+        db = ensure_fresh(open_db())
+        try:
+            r = db.execute("SELECT id,version,expires FROM memories "
+                           "WHERE file=?", (rel(f),)).fetchone()
+        finally:
+            db.close()
+        if not r:
+            print(f"state set: wrote {rel(f)} but it is not indexed "
+                  "(run mem.py sync)", file=sys.stderr)
+            return 1
+        print(f"state set: {r['id']}@v{r['version']} key={stem} "
+              f"ttl={args.ttl_days}d expires={r['expires'] or '(never)'}")
+        return 0
+    if args.state_cmd == "get":
+        db = ensure_fresh(open_db())
+        try:
+            f = find_file(db, args.target)
+        finally:
+            db.close()
+        if not f:
+            print(f"state get: no slot {args.target!r} "
+                  "(write one: mem.py state set <name> --value ...)")
+            return 1
+        parsed = parse_md(f)
+        if not parsed:
+            print("state get: bad frontmatter", file=sys.stderr)
+            return 1
+        fm, body = parsed
+        key = fm.get("state-key", "")
+        st = fm.get("status", "active")
+        if st != "active":
+            print(f"state get: {rel(f)} is {st} (forget tombstoned it; "
+                  "state set refreshes the slot)")
+            return 1
+        if args.key and key != args.key:
+            print(f"state get: {rel(f)} is not slot {args.key!r} "
+                  f"(key={key or '(none)'})")
+            return 1
+        expires = fm.get("expires", "")
+        expired = bool(expires) and expires < today()
+        print(f"state get: {rel(f)} key={key or '(none)'} "
+              f"updated={fm.get('updated', '?')} "
+              f"expires={expires or '(never)'}"
+              + (" [EXPIRED - recall hides it; state set refreshes]"
+                 if expired else ""))
+        print(body.strip())
+        return 1 if expired else 0
+    if args.state_cmd == "clear":
+        stem = safe_stem(args.name)
+        if stem is None:
+            print(f"state clear: bad name: {args.name!r}", file=sys.stderr)
+            return 2
+        f = state_path(stem)
+        if not f.is_file():
+            print(f"state clear: no slot {stem!r}")
+            return 1
+        try:
+            f.unlink()
+        except OSError as e:
+            print(f"state clear: cannot remove {rel(f)}: {e}", file=sys.stderr)
+            return 1
+        db = ensure_fresh(open_db())
+        try:
+            # tombstone like forget (files are the source of truth; the next
+            # sync would drop the row anyway - keep one code path)
+            db.execute("UPDATE memories SET status='deleted' WHERE file=?",
+                       (rel(f),))
+            db.commit()
+        finally:
+            db.close()
+        print(f"state clear: {rel(f)} removed")
+        return 0
+    print(f"state: unknown subcommand {args.state_cmd!r}", file=sys.stderr)
+    return 2
+
+
 def one_line(text, width=90):
     for line in text.splitlines():
         line = line.strip().lstrip("#").strip()
@@ -2361,9 +2780,14 @@ MCP_SERVER_INFO = {"name": "mem", "version": "2.0.0"}
 MCP_INSTRUCTIONS = (
     "XMemo local memory over md files + SQLite index. remember writes a new "
     "record (returns citation id@vN); recall/search finds active records "
-    "(bm25+recency+importance+cosine); update supersedes a record (old -> "
-    "superseded, new version); forget tombstones; link relates records "
-    "without a new version. Prefer recall before writing to avoid duplicates."
+    "(bm25+recency+importance+cosine; explain=true adds score breakdown, "
+    "since/until/offset narrow it); update supersedes a record (old -> "
+    "superseded, new version; pass expected_version to refuse stale "
+    "writes); forget WITHOUT confirm only returns the plan (pass "
+    "confirm=true to tombstone); show returns a read receipt (pass "
+    "expect_receipt back to detect a changed record); save_state/get_state/"
+    "clear_state manage the TTL'd handoff slot. Prefer recall before "
+    "writing to avoid duplicates."
 )
 MCP_TYPES = ["semantic", "episodic", "procedural", "working", "identity"]
 
@@ -2376,6 +2800,9 @@ MCP_REQUIRED = {
     "restore": ("target",),
     "show": ("target",),
     "link": ("target",),
+    "save_state": ("name", "text"),
+    "get_state": ("target",),
+    "clear_state": ("name",),
 }
 
 
@@ -2405,8 +2832,14 @@ def _mcp_tools():
          "inputSchema": {"type": "object", "properties": {
              "query": {"type": "string"},
              "limit": {"type": "integer", "default": 10},
+             "offset": {"type": "integer", "default": 0,
+                        "description": "skip the top N hits after ranking (pagination)"},
              "type": dict(type_prop, description="filter by record type"),
              "path": {"type": "string", "description":"namespace prefix filter"},
+             "since": {"type": "string", "description": "YYYY-MM-DD: only records updated on/after"},
+             "until": {"type": "string", "description": "YYYY-MM-DD: only records updated on/before"},
+             "explain": {"type": "boolean", "default": False,
+                         "description": "add why-lines (score term weights) to the output"},
              "no_vector": {"type": "boolean", "default": False,
                            "description": "pure FTS5, no embedding server calls"},
              "no_artifacts": {"type": "boolean", "default": False},
@@ -2425,11 +2858,18 @@ def _mcp_tools():
              "text": {"type": "string", "description": "new full content"},
              "importance": {"type": "integer", "minimum": 1, "maximum": 5},
              "related": {"type": "string", "description": "replace related ids"},
+             "expected_version": {"type": "integer",
+                                  "description": "CAS: refuse (version conflict) "
+                                                 "unless the record is vN right now"},
          }, "required": ["target", "text"]}},
         {"name": "forget",
-         "description": "Tombstone a record (status=deleted); recall stops returning it.",
+         "description": "Tombstone a record (status=deleted); recall stops "
+                        "returning it. Without confirm=true this only returns "
+                        "the plan (consent guard, rc=2).",
          "inputSchema": {"type": "object", "properties": {
              "target": dict(target_prop),
+             "confirm": {"type": "boolean", "default": False,
+                         "description": "actually apply the tombstone"},
          }, "required": ["target"]}},
         {"name": "restore",
          "description": "Restore a tombstoned record back to active.",
@@ -2442,11 +2882,19 @@ def _mcp_tools():
              "status": {"type": "string",
                         "enum": ["active", "superseded", "deleted"]},
              "type": dict(type_prop),
+             "offset": {"type": "integer", "default": 0,
+                        "description": "skip the first N rows"},
+             "limit": {"type": "integer",
+                       "description": "max rows (default: all)"},
          }}},
         {"name": "show",
-         "description": "Show one record in full (frontmatter, links, content).",
+         "description": "Show one record in full (frontmatter, links, content) "
+                        "plus its read receipt (sha256 of id@version+content).",
          "inputSchema": {"type": "object", "properties": {
              "target": dict(target_prop),
+             "expect_receipt": {"type": "string",
+                                "description": "stale-read guard: fail unless the "
+                                               "record still hashes to this receipt"},
          }, "required": ["target"]}},
         {"name": "link",
          "description": "Show or edit related links of a record (no new version).",
@@ -2457,6 +2905,29 @@ def _mcp_tools():
              "off": {"type": "boolean", "default": False,
                      "description": "remove these ids instead of adding"},
          }, "required": ["target"]}},
+        {"name": "save_state",
+         "description": "Write/replace the TTL'd handoff slot (one working "
+                        "record per name). Refreshes the expiry; recall "
+                        "hides the slot once it expires.",
+         "inputSchema": {"type": "object", "properties": {
+             "name": {"type": "string", "description": "slot name (bare stem)"},
+             "text": {"type": "string", "description": "slot content"},
+             "ttl_days": {"type": "integer", "default": 14,
+                          "description": "expires after N days, 0 = never"},
+         }, "required": ["name", "text"]}},
+        {"name": "get_state",
+         "description": "Read the handoff slot (rc/failure when missing or "
+                        "expired - expired is reported explicitly, never silent).",
+         "inputSchema": {"type": "object", "properties": {
+             "target": dict(target_prop),
+             "key": {"type": "string",
+                     "description": "fail unless the slot's state-key matches"},
+         }, "required": ["target"]}},
+        {"name": "clear_state",
+         "description": "Delete the handoff slot file and tombstone its row.",
+         "inputSchema": {"type": "object", "properties": {
+             "name": {"type": "string", "description": "slot name"},
+         }, "required": ["name"]}},
     ]
 
 
@@ -2494,8 +2965,12 @@ def _mcp_dispatch(name, a):
                 # explicit None check: limit:0 must stay 0, not become 10
                 limit=(DEFAULT_LIMIT if a.get("limit") is None
                        else max(0, int(a["limit"]))),
+                offset=(0 if a.get("offset") is None
+                        else max(0, int(a["offset"]))),
                 max_bytes=DEFAULT_MAX_BYTES, type=a.get("type"),
                 path=a.get("path"), json=False,
+                since=a.get("since"), until=a.get("until"),
+                explain=bool(a.get("explain")),
                 no_vector=bool(a.get("no_vector")),
                 no_artifacts=bool(a.get("no_artifacts")))
             fn = cmd_recall
@@ -2506,25 +2981,48 @@ def _mcp_dispatch(name, a):
                     return f"invalid importance: {imp} (1-5)", True
             ns = argparse.Namespace(
                 target=a.get("target"), text=a.get("text"), file=None,
-                importance=a.get("importance"), related=a.get("related"))
+                importance=a.get("importance"), related=a.get("related"),
+                expected_version=a.get("expected_version"))
             fn = cmd_update
         elif name in ("forget", "restore"):
-            ns = argparse.Namespace(target=a.get("target"))
+            # forget: confirm=true is the consent guard (default = plan only)
+            ns = argparse.Namespace(target=a.get("target"),
+                                    yes=bool(a.get("confirm")))
             fn = cmd_forget if name == "forget" else cmd_restore
         elif name == "list":
             if a.get("status") is not None and a.get("status") not in (
                     "active", "superseded", "deleted"):
                 return f"invalid status: {a.get('status')!r}", True
-            ns = argparse.Namespace(status=a.get("status"), type=a.get("type"))
+            ns = argparse.Namespace(
+                status=a.get("status"), type=a.get("type"),
+                offset=(0 if a.get("offset") is None
+                        else max(0, int(a["offset"]))),
+                limit=a.get("limit"))
             fn = cmd_list
         elif name == "show":
-            ns = argparse.Namespace(target=a.get("target"))
+            ns = argparse.Namespace(target=a.get("target"),
+                                    expect=a.get("expect_receipt"))
             fn = cmd_show
         elif name == "link":
             ns = argparse.Namespace(target=a.get("target"),
                                     ids=[str(i) for i in (a.get("ids") or [])],
                                     off=bool(a.get("off")))
             fn = cmd_link
+        elif name in ("save_state", "get_state", "clear_state"):
+            if name == "save_state":
+                ttl = (14 if a.get("ttl_days") is None
+                       else int(a.get("ttl_days")))
+                ns = argparse.Namespace(state_cmd="set", name=a.get("name"),
+                                        text=a.get("text"), value=None,
+                                        file=None, ttl_days=ttl)
+            elif name == "get_state":
+                ns = argparse.Namespace(state_cmd="get",
+                                        target=a.get("target"),
+                                        key=a.get("key"))
+            else:
+                ns = argparse.Namespace(state_cmd="clear",
+                                        name=a.get("name"))
+            fn = cmd_state
         else:
             return f"unknown tool: {name}", True
     except (TypeError, ValueError) as e:
@@ -2644,15 +3142,19 @@ def main():
     ap = argparse.ArgumentParser(prog="mem.py", description="XMemo local memory CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("sync", help="rebuild memory.db from memory\\*.md")
+    p = sub.add_parser("sync", help="rebuild memory.db from memory\\*.md")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the plan (new/changed/removed) without writing")
 
     p = sub.add_parser("embed", help="fill embedding vectors (needs embedding server)")
     p.add_argument("--force", action="store_true", help="re-embed all records")
 
-    sub.add_parser("sweep",
-                   help="scheduled maintenance: record vectors + link "
-                        "suggestions + artifact vectors (one embed lock; "
-                        "rc=1 = deferred, run again later)")
+    p = sub.add_parser("sweep",
+                       help="scheduled maintenance: record vectors + link "
+                            "suggestions + artifact vectors (one embed lock; "
+                            "rc=1 = deferred, run again later)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print pending counts only: no lock, no network, no writes")
 
     p = sub.add_parser("recall", help="search active memories")
     p.add_argument("query")
@@ -2668,6 +3170,15 @@ def main():
                    help="skip embedding rerank (pure FTS5, no server calls)")
     p.add_argument("--no-artifacts", action="store_true",
                    help="skip logs/*.md artifact fallback search")
+    p.add_argument("--offset", type=int, default=0,
+                   help="skip the top N hits after ranking (pagination)")
+    p.add_argument("--since", metavar="YYYY-MM-DD",
+                   help="only records updated on/after this date")
+    p.add_argument("--until", metavar="YYYY-MM-DD",
+                   help="only records updated on/before this date")
+    p.add_argument("--explain", action="store_true",
+                   help="print why each hit scored what it scored "
+                        "(term weights + active filters)")
 
     p = sub.add_parser("remember", help="write a new memory file + index it")
     p.add_argument("text", nargs="?", help="memory text (or use --file PATH)")
@@ -2692,9 +3203,15 @@ def main():
     p.add_argument("--importance", type=int)
     p.add_argument("--related", default=None,
                    help="replace related ids (keeps old ones if omitted)")
+    p.add_argument("--expected-version", type=int, metavar="N",
+                   help="CAS: fail with rc=3 unless the record is vN now")
 
-    p = sub.add_parser("forget", help="tombstone (status=deleted)")
+    p = sub.add_parser("forget",
+                       help="tombstone (status=deleted); without --yes only "
+                            "prints the plan (rc=2)")
     p.add_argument("target")
+    p.add_argument("--yes", "-y", action="store_true",
+                   help="confirm the tombstone (consent guard)")
 
     p = sub.add_parser("restore", help="restore tombstoned memory")
     p.add_argument("target")
@@ -2703,9 +3220,16 @@ def main():
     p.add_argument("--status", choices=["active", "superseded", "deleted"])
     p.add_argument("--type", choices=["semantic", "episodic", "procedural",
                                       "working", "identity"])
+    p.add_argument("--offset", type=int, default=0,
+                   help="skip the first N rows (pagination)")
+    p.add_argument("--limit", type=int, default=None,
+                   help="max rows to print (default: all)")
 
     p = sub.add_parser("show", help="show one record in full")
     p.add_argument("target")
+    p.add_argument("--expect", metavar="RECEIPT",
+                   help="rc=3 unless the record still hashes to this receipt "
+                        "(stale-read guard; receipt comes from a prior show)")
 
     p = sub.add_parser("link", aliases=["links"],
                        help="show related records; add/remove ids "
@@ -2714,6 +3238,24 @@ def main():
     p.add_argument("ids", nargs="*",
                    help="ids to link, e.g. 12 15 (none = show)")
     p.add_argument("--off", action="store_true", help="remove these ids")
+
+    p = sub.add_parser("state",
+                       help="TTL'd handoff slot: set/get/clear "
+                            "(one working record per name)")
+    s = p.add_subparsers(dest="state_cmd", required=True)
+    ps = s.add_parser("set", help="write/replace the slot (refreshes TTL)")
+    ps.add_argument("name", help="slot name (bare stem, e.g. handoff)")
+    ps.add_argument("text", nargs="?", help="slot text (or use --value/--file)")
+    ps.add_argument("--value", help="slot text, named form (same as positional)")
+    ps.add_argument("--file", metavar="PATH",
+                    help="read text from file (UTF-8; '-' = stdin)")
+    ps.add_argument("--ttl-days", type=int, default=14,
+                    help="expires after N days, 0 = never (default 14)")
+    pg = s.add_parser("get", help="show the slot (rc=1 when missing/expired)")
+    pg.add_argument("target", help="slot name, file or id")
+    pg.add_argument("--key", help="fail unless the slot's state-key matches")
+    pc = s.add_parser("clear", help="delete the slot file + tombstone its row")
+    pc.add_argument("name", help="slot name")
 
     sub.add_parser("index", help="regenerate MEMORY.md from db")
 
@@ -2743,6 +3285,8 @@ def main():
         return cmd_show(args)
     if args.cmd in ("link", "links"):   # `links` kept as alias
         return cmd_link(args)
+    if args.cmd == "state":
+        return cmd_state(args)
     if args.cmd == "index":
         return cmd_index(args)
     if args.cmd == "serve":
